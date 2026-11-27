@@ -2947,7 +2947,7 @@ Function CheckAdminPrivilege
     FileClose $0
   ${EndUnless}
 
-  MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_APP_NOT_ADMIN_ERROR_BEFORE)$ITEM_LOCATION$(MSG_APP_NOT_ADMIN_ERROR_AFTER)$\r$\n$\r$\n[Details]$\r$\n$ADMIN_DIAG" /SD IDOK
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$ADMIN_DIAG" /SD IDOK
   Abort
 
 PRIVILEGE_TEST_DONE:
