@@ -2798,76 +2798,159 @@ Function CheckCleanInstall
 FunctionEnd
 
 Var REQUIRE_ADMIN
+Var ADMIN_DIAG
+Var ADMIN_LOCK
+Var ADMIN_ELEVATED
+
+; collect details to the variable $ADMIN_DIAG (it will succeed even if failed to log)
+!macro _AdminDiag _MSG
+  StrCpy $ADMIN_DIAG "$ADMIN_DIAG${_MSG}$\r$\n"
+  ${LogWithTimestamp} "${_MSG}"
+!macroend
+!define AdminDiag `!insertmacro _AdminDiag`
+
+; convert stack error code to a human readable format string
+Function AdminCheck_ErrText
+  Exch $0                 ; $0 = error code
+  Push $1
+  Push $2
+  System::Call 'kernel32::FormatMessage(i 0x1200, p 0, i r0, i 0, t .r1, i ${NSIS_MAX_STRLEN}, p 0) i .r2'
+  ${If} $2 = 0
+    StrCpy $1 ""
+  ${Else}
+    ; 末尾の CRLF を除去
+    StrLen $2 $1
+    ${If} $2 > 2
+      IntOp $2 $2 - 2
+      StrCpy $1 $1 $2
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "$0 $1"
+  Pop $2
+  Pop $1
+  Exch $0                 ; restore original $0 and stack the result
+FunctionEnd
+
 Function CheckAdminPrivilege
-    ${LogWithTimestamp} "CheckAdminPrivilege"
-    ${ReadINIStrWithDefault} $REQUIRE_ADMIN "${INIPATH}" "${INSTALLER_NAME}" "RequireAdminPrivilege" "${REQUIRE_ADMIN}"
-    ${If} "$REQUIRE_ADMIN" == "false"
-      ${LogWithTimestamp} "    => skip administrator privilege check"
-      GoTo PRIVILEGE_TEST_DONE
-    ${EndIf}
+  StrCpy $ADMIN_DIAG ""
+  ${LogWithTimestamp} "CheckAdminPrivilege"
+  ${ReadINIStrWithDefault} $REQUIRE_ADMIN "${INIPATH}" "${INSTALLER_NAME}" "RequireAdminPrivilege" "${REQUIRE_ADMIN}"
+  ${If} "$REQUIRE_ADMIN" == "false"
+    ${LogWithTimestamp} "    => skip administrator privilege check"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
 
-    ; check by file writing
-    ${ReadINIStrWithDefault} $ITEM_LOCATION "${INIPATH}" "${INSTALLER_NAME}" "AdminPrivilegeCheckDirectory" "${ADMIN_CHECK_DIR}"
+  ; ---- 1. confirm elevated state of the process token ----
+  StrCpy $ADMIN_ELEVATED "?"
+  StrCpy $6 "?"
+  System::Call 'kernel32::GetCurrentProcess() p .r0'
+  System::Call 'advapi32::OpenProcessToken(p r0, i 8, *p .r1) i .r2'   ; TOKEN_QUERY
+  ${If} $2 <> 0
+    System::Call 'advapi32::GetTokenInformation(p r1, i 20, *i .r3, i 4, *i .r4) i .r5' ; TokenElevation
+    StrCpy $ADMIN_ELEVATED $3
+    System::Call 'advapi32::GetTokenInformation(p r1, i 18, *i .r6, i 4, *i .r4) i .r5' ; TokenElevationType
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${Else}
+    System::Call 'kernel32::GetLastError() i .r3'
+    ${AdminDiag} "OpenProcessToken failed (err=$3)"
+  ${EndIf}
+  ${AdminDiag} "Elevated=$ADMIN_ELEVATED, ElevationType=$6 (1=default 2=full 3=limited)"
+
+  ; ---- 2. try to write the lock file ----
+  ${ReadINIStrWithDefault} $ITEM_LOCATION "${INIPATH}" "${INSTALLER_NAME}" "AdminPrivilegeCheckDirectory" "${ADMIN_CHECK_DIR}"
+  Call ResolveItemLocation
+  ${If} "$ITEM_LOCATION" == ""
+    StrCpy $ITEM_LOCATION "$APP_PROGRAMFILES"
     Call ResolveItemLocation
-    ${If} "$ITEM_LOCATION" == ""
-      StrCpy $ITEM_LOCATION "$APP_PROGRAMFILES"
-      Call ResolveItemLocation
-    ${EndIf}
-    ${LogWithTimestamp} "  Checking access rights by file access to $ITEM_LOCATION"
-    ${Unless} "$ITEM_LOCATION" == ""
-      StrCpy $ITEM_LOCATION "$ITEM_LOCATION\_${INSTALLER_NAME}.lock"
-      ${If} ${FileExists} "$ITEM_LOCATION"
-        Delete "$ITEM_LOCATION"
-        ${Unless} ${FileExists} "$ITEM_LOCATION"
-          ${LogWithTimestamp} "  => has access right: writable to $ITEM_LOCATION"
-          GoTo PRIVILEGE_TEST_DONE
-        ${EndUnless}
+  ${EndIf}
+
+  ${If} "$ITEM_LOCATION" == ""
+    ${AdminDiag} "CheckDir: (empty)"
+  ${Else}
+    StrCpy $ADMIN_LOCK "$ITEM_LOCATION\_${INSTALLER_NAME}.lock"
+    ${AdminDiag} "Lock: $ADMIN_LOCK"
+
+    ${If} ${FileExists} "$ADMIN_LOCK"
+      ${AdminDiag} "  lock file already exists"
+      System::Call 'kernel32::DeleteFile(t "$ADMIN_LOCK") i .r1 ? e'
+      Pop $2
+      ${If} $1 = 0
+        Push $2
+        Call AdminCheck_ErrText
+        Pop $3
+        ${AdminDiag} "  DeleteFile failed: $3"
       ${Else}
-        WriteINIStr "$ITEM_LOCATION" "${INSTALLER_NAME}" "test" "true"
-        FlushINI "$ITEM_LOCATION"
-        ${If} ${FileExists} "$ITEM_LOCATION"
-          ${LogWithTimestamp} "  => has access right: writable to $ITEM_LOCATION"
-          Delete "$ITEM_LOCATION"
-          GoTo PRIVILEGE_TEST_DONE
-        ${EndIf}
+        ${AdminDiag} "  DeleteFile ok (stale lock removed)"
       ${EndIf}
-    ${EndUnless}
-
-    ${LogWithTimestamp} "  Checking access rights by sid"
-    ; check by sid (administrator ends with -500)
-    AccessControl::GetCurrentUserName
-    Pop $0
-    ${LogWithTimestamp} "    name = $0"
-    AccessControl::NameToSid $0
-    Pop $0
-    ${LogWithTimestamp} "    sid = $0"
-    ${WordFind} $0 "-" "-1" $1
-    ${If} $1 == "500"
-      ${LogWithTimestamp} "    => local administrator"
-      GoTo PRIVILEGE_TEST_DONE
     ${EndIf}
 
-    ${If} $0 == "S-1-5-18"
-      ${LogWithTimestamp} "    => local system"
+    ; GENERIC_WRITE / not shared / CREATE_NEW / FILE_ATTRIBUTE_NORMAL
+    System::Call 'kernel32::CreateFile(t "$ADMIN_LOCK", i 0x40000000, i 0, p 0, i 1, i 0x80, p 0) i .r1 ? e'
+    Pop $2
+    ${If} $1 = -1
+      Push $2
+      Call AdminCheck_ErrText
+      Pop $3
+      ${AdminDiag} "  CreateFile failed: $3"
+    ${Else}
+      System::Call 'kernel32::CloseHandle(i r1)'
+      System::Call 'kernel32::DeleteFile(t "$ADMIN_LOCK")'
+      ${AdminDiag} "  => writable"
       GoTo PRIVILEGE_TEST_DONE
     ${EndIf}
+  ${EndIf}
 
-    ${LogWithTimestamp} "  Checking access rights by local group"
-    ; check by local group
-    UserMgr::GetCurrentUserName
-    Pop $0
-    UserMgr::IsMemberOfGroup "$0" "Administrators"
-    Pop $0
-    ${If} "$0" == "TRUE"
-      ${LogWithTimestamp} "    => local administrators"
-      GoTo PRIVILEGE_TEST_DONE
-    ${EndIf}
+  ; ---- 3. detection based on tokens ----
+  UserInfo::GetAccountType
+  Pop $0
+  ${AdminDiag} "UserInfo::GetAccountType=$0"
+  ${If} "$ADMIN_ELEVATED" == "1"
+    ${AdminDiag} "  => elevated token (write test failed, see above)"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
+  ${If} "$0" == "Admin"
+    ${AdminDiag} "  => account type Admin"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
 
-    ${LogWithTimestamp} "  No access rights."
-    MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_APP_NOT_ADMIN_ERROR_BEFORE)$ITEM_LOCATION$(MSG_APP_NOT_ADMIN_ERROR_AFTER)" /SD IDOK
-    Abort
+  ; ---- 4. legacy detection method ----
+  AccessControl::GetCurrentUserName
+  Pop $0
+  AccessControl::NameToSid $0
+  Pop $1
+  ${AdminDiag} "User=$0 / SID=$1"
+  ${WordFind} $1 "-" "-1" $2
+  ${If} "$2" == "500"
+    ${AdminDiag} "  => built-in Administrator"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
+  ${If} "$1" == "S-1-5-18"
+    ${AdminDiag} "  => local system"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
 
-  PRIVILEGE_TEST_DONE:
+  UserMgr::GetCurrentUserName
+  Pop $0
+  UserMgr::IsMemberOfGroup "$0" "Administrators"
+  Pop $3
+  ${AdminDiag} "UserMgr: user=$0 IsMemberOf(Administrators)=$3"
+  ${If} "$3" == "TRUE"
+    ${AdminDiag} "  => local administrators"
+    GoTo PRIVILEGE_TEST_DONE
+  ${EndIf}
+
+  ; ---- failure case: store details to $TEMP and report with MessageBox ----
+  ClearErrors
+  FileOpen $0 "$TEMP\_${INSTALLER_NAME}-admincheck.txt" w
+  ${Unless} ${Errors}
+    FileWrite $0 "$ADMIN_DIAG"
+    FileClose $0
+  ${EndUnless}
+
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_APP_NOT_ADMIN_ERROR_BEFORE)$ITEM_LOCATION$(MSG_APP_NOT_ADMIN_ERROR_AFTER)$\r$\n$\r$\n[Details]$\r$\n$ADMIN_DIAG" /SD IDOK
+  Abort
+
+PRIVILEGE_TEST_DONE:
 FunctionEnd
 
 Function CheckInstalled
